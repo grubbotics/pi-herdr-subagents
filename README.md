@@ -416,6 +416,8 @@ Resume any Pi child session by its reported `.jsonl` path, including forked sess
 
 Before launching the resumed Pi session, `subagent_resume` checks the session's context usage (`get_session_stats` over a headless Pi RPC). When less than 60% of the context window remains (more than 40% used), it compacts the session first with Pi's `compact` command, so the follow-on starts from the summary instead of reloading the whole history. Compaction is best-effort: if the check or the compaction fails or times out, the resume proceeds without it. The result notes when compaction happened (for example `Context compacted (96% → 3% used).`).
 
+An open Pi process keeps the extension code it loaded at startup. When the extension files under `pi-extension/subagents/` changed on disk since then, `subagent_resume` does not run the stale code: it records the resume request, lets the current turn settle, reloads Pi automatically (`/subagents-reload-runtime`), and then performs the resume with the newly loaded code. A tool that runs while its own extension code is stale therefore returns a `reloading` status instead of launching the pane.
+
 **Interaction flow:**
 1. Child calls `caller_ping({ message: "Not sure which schema to use" })`
 2. Child session exits (like `subagent_done`)

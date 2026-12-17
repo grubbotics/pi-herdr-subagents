@@ -46,6 +46,7 @@ import {
   maybeCompactSessionBeforeResume,
   type CompactionResult,
 } from "./context-compact.ts";
+import { extensionFingerprint, isExtensionStale } from "./extension-fingerprint.ts";
 import { resolveModelDefault, type ModelConfig } from "./model-config.ts";
 import { getSubagentConfig } from "./config.ts";
 import { describeDefaultRouting, resolveCliRouting } from "./cli-routing.ts";
@@ -622,12 +623,23 @@ interface RunningSubagent {
   runtimePlan: ResolvedRuntimePlan | undefined;
 }
 
+export interface ResumeRequestParams {
+  sessionPath: string;
+  name?: string;
+  message?: string;
+  autoExit?: boolean;
+}
+
 interface SubagentRuntime {
   runningSubagents: Map<string, RunningSubagent>;
   pi?: ExtensionAPI;
   latestCtx?: ExtensionContext;
   modelCatalog?: string;
   agentCatalog?: string;
+  /** Fingerprint of the extension files captured when this module was evaluated. */
+  loadedExtensionFingerprint?: string;
+  /** A resume deferred until after the extension reload that its stale code requested. */
+  pendingResume?: ResumeRequestParams;
 }
 
 function createSubagentRuntime(): SubagentRuntime {
@@ -1461,10 +1473,29 @@ async function watchSubagent(
 
 export default function subagentsExtension(pi: ExtensionAPI) {
   runtime.pi = pi;
+  runtime.loadedExtensionFingerprint = extensionFingerprint(SUBAGENTS_DIR);
+  const RELOAD_COMMAND = "subagents-reload-runtime";
+  let reloadRequested = false;
+
+  // Reloading after the extension files change on disk (an open Pi process
+  // keeps the code it loaded at startup) is requested by a tool and executed
+  // once the agent settles, because Pi cannot reload during a running turn.
+  pi.registerCommand(RELOAD_COMMAND, {
+    description: "Reload Pi extensions (used automatically after subagent extension files change)",
+    handler: async (_args, ctx) => {
+      await ctx.reload();
+      return;
+    },
+  });
+  pi.on("agent_settled", () => {
+    if (!reloadRequested) return;
+    reloadRequested = false;
+    pi.sendUserMessage(`/${RELOAD_COMMAND}`, { expandPromptTemplates: true });
+  });
 
   // Capture the UI context for widget updates and restore presentation for
   // subagents whose watchers survived a reload.
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     runtime.latestCtx = ctx;
     if (config.loadError) {
       const problem = config.loadError;
@@ -1485,6 +1516,39 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       startWidgetRefresh();
       startStatusRefresh(pi);
       updateWidget();
+    }
+    if ((event as any)?.reason === "reload") {
+      const pending = runtime.pendingResume;
+      if (pending) {
+        runtime.pendingResume = undefined;
+        void resumeSubagentSession(pending, ctx).then((result) => {
+          const details = result.details as any;
+          if (!details?.error) return;
+          const text =
+            typeof result.content?.[0]?.text === "string"
+              ? result.content[0].text
+              : "Resumed session failed to start.";
+          pi.sendMessage(
+            {
+              customType: "subagent_result",
+              content: text,
+              display: true,
+              details: { error: details.error },
+            },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        }).catch((err) => {
+          pi.sendMessage(
+            {
+              customType: "subagent_result",
+              content: `Resume error: ${err?.message ?? String(err)}`,
+              display: true,
+              details: { error: err?.message ?? String(err) },
+            },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        });
+      }
     }
   });
 
@@ -1511,6 +1575,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     }
 
     cleanupSubagentsForShutdown((event as any).reason, runningSubagents);
+    if ((event as any).reason !== "reload") {
+      runtime.pendingResume = undefined;
+    }
   });
 
   // Tools denied via PI_DENY_TOOLS env var (set by parent agent based on frontmatter)
@@ -1872,6 +1939,248 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
 
 
+  async function resumeSubagentSession(params: ResumeRequestParams, ctx: ExtensionContext) {
+    const name = params.name ?? "Resume";
+    const { autoExit, interactive } = resolveResumeLaunchBehavior(params);
+    const startTime = Date.now();
+    const id = Math.random().toString(16).slice(2, 10);
+
+    if (!isTerminalAvailable()) {
+      return muxUnavailableResult();
+    }
+
+    if (!existsSync(params.sessionPath)) {
+      return {
+        content: [
+          { type: "text", text: `Error: session file not found: ${params.sessionPath}` },
+        ],
+        details: { error: "session not found" },
+      };
+    }
+
+    let sessionPath: string;
+    let policy: PiToolPolicy;
+    try {
+      sessionPath = realpathSync(params.sessionPath);
+      policy = readPiToolPolicy(sessionPath);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      return {
+        content: [{ type: "text", text }],
+        details: { error: "tool policy" },
+      };
+    }
+
+    // Before loading the old session into the resumed pane, compact it
+    // when less than 60% of its context window remains. A failed or
+    // timed-out compaction never blocks the resume.
+    let contextCompaction: CompactionResult | undefined;
+    try {
+      contextCompaction = await maybeCompactSessionBeforeResume(sessionPath);
+    } catch (error) {
+      contextCompaction = {
+        status: "failed",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    // Record entry count before resuming so we can extract new messages
+    // (after any compaction entry, which is not part of the answer).
+    const entryCountBefore = getNewEntries(sessionPath, 0).length;
+
+    const parts = buildPiSessionArgs(sessionPath, SUBAGENTS_DIR, policy.toolAllowlist, shellQuote);
+
+    const sessionId = ctx.sessionManager.getSessionId();
+    const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
+    const activityFile = getSubagentActivityFile(artifactDir, id);
+    mkdirSync(dirname(activityFile), { recursive: true });
+
+    let resumeMsgFile: string | undefined;
+    if (params.message) {
+      const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      resumeMsgFile = join(
+        artifactDir,
+        "subagent-resume",
+        `${name
+          .toLowerCase()
+          .replace(/[^a-z0-9\s-]/g, "")
+          .replace(/\s+/g, "-")
+          .replace(/-+/g, "-")
+          .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
+      );
+      mkdirSync(dirname(resumeMsgFile), { recursive: true });
+      writeFileSync(resumeMsgFile, params.message, "utf8");
+      parts.push(shellQuote(`@${resumeMsgFile}`));
+    }
+
+    // Build env prefix — propagate PI_CODING_AGENT_DIR for config isolation
+    const resumeEnvParts: string[] = [];
+    if (process.env.PI_CODING_AGENT_DIR) {
+      resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellQuote(process.env.PI_CODING_AGENT_DIR)}`);
+    }
+    resumeEnvParts.push(piDenyToolsAssignment(childDeniedTools(policy.denyTools), shellQuote));
+    resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellQuote(name)}`);
+    resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellQuote(sessionPath)}`);
+    resumeEnvParts.push(`PI_SUBAGENT_ID=${shellQuote(id)}`);
+    resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
+    if (policy.agent) {
+      // Restores the self-spawn guard and the child's role label.
+      resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellQuote(policy.agent)}`);
+    }
+    if (autoExit) {
+      resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+    }
+    const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
+
+    const command = `${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const launchScriptFile = join(
+      artifactDir,
+      "subagent-scripts",
+      `${name
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, "")
+        .replace(/\s+/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
+    );
+    const surface = await launchSubagentTerminal({
+      name,
+      task: params.message ?? "resumed session",
+      cwd: ctx.cwd,
+      layout: resolveSubagentLayout(),
+      command,
+      scriptPath: launchScriptFile,
+    });
+
+    // Register as a running subagent for widget tracking
+    const running: RunningSubagent = {
+      id,
+      name,
+      task: params.message ?? "resumed session",
+      surface,
+      startTime,
+      sessionFile: sessionPath,
+      launchScriptFile,
+      activityFile,
+      interactive,
+      runtimePlan: undefined,
+      lifecycle: createLifecycle(startTime),
+    };
+    runningSubagents.set(id, running);
+    startWidgetRefresh();
+    startStatusRefresh(pi);
+
+    // Fire-and-forget watcher
+    const watcherAbort = new AbortController();
+    running.abortController = watcherAbort;
+
+    watchSubagent(running, watcherAbort.signal)
+      .then((result) => {
+        if (!shouldDeliverSubagentCompletion(running)) {
+          running.lifecycle = markDelivery(running.lifecycle, "suppressed");
+          runningSubagents.delete(running.id);
+          updateWidget();
+          return;
+        }
+        running.lifecycle = markDelivery(running.lifecycle, "delivered");
+        runningSubagents.delete(running.id);
+        updateWidget();
+        const completionApi = selectCompletionApi(pi, runtime.pi);
+
+        if (result.ping) {
+          const sessionRef = `\n\nSession: ${sessionPath}\nResume: pi --session ${sessionPath}`;
+          completionApi.sendMessage(
+            {
+              customType: "subagent_ping",
+              content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
+              display: true,
+              details: {
+                name: result.ping.name,
+                message: result.ping.message,
+                sessionFile: sessionPath,
+              },
+            },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+          return;
+        }
+
+        const allEntries = getNewEntries(sessionPath, entryCountBefore);
+        const summary = findLastAssistantMessage(allEntries) ??
+          (result.errorMessage
+            ? `Subagent error: ${result.errorMessage}`
+            : result.exitCode !== 0
+              ? `Resumed session exited with code ${result.exitCode}`
+              : "Resumed session exited without new output");
+        const basePresentation = resolveResultPresentation(
+          { ...result, summary, sessionFile: sessionPath },
+          name,
+        );
+        const presentation = running.runtimePlan?.runtimeMismatch
+          ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
+          : basePresentation;
+
+        completionApi.sendMessage(
+          {
+            customType: "subagent_result",
+            content: presentation,
+            display: true,
+            details: {
+              name,
+              task: params.message ?? "resumed session",
+              exitCode: result.exitCode,
+              elapsed: result.elapsed,
+              sessionFile: sessionPath,
+              ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+              ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
+            },
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      })
+      .catch((err) => {
+        if (!shouldDeliverSubagentCompletion(running)) {
+          running.lifecycle = markDelivery(running.lifecycle, "suppressed");
+          runningSubagents.delete(running.id);
+          updateWidget();
+          return;
+        }
+        running.lifecycle = markDelivery(running.lifecycle, "delivered");
+        runningSubagents.delete(running.id);
+        updateWidget();
+        selectCompletionApi(pi, runtime.pi).sendMessage(
+          {
+            customType: "subagent_result",
+            content: `Resume error: ${err?.message ?? String(err)}`,
+            display: true,
+            details: { name, error: err?.message },
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      });
+
+    const compactNote =
+      contextCompaction?.status === "compacted"
+        ? ` Context compacted (${Math.round(contextCompaction.percentUsedBefore ?? 0)}% → ${
+            contextCompaction.percentUsedAfter === undefined
+              ? "?"
+              : Math.round(contextCompaction.percentUsedAfter)
+          }% used).`
+        : "";
+    return {
+      content: [{ type: "text", text: `Session "${name}" resumed.${compactNote}` }],
+      details: {
+        id,
+        name,
+        sessionPath,
+        launchScriptFile,
+        status: "started",
+        ...(contextCompaction ? { contextCompaction } : {}),
+      },
+    };
+
+  }
+
   // ── subagent_resume tool ──
   if (shouldRegister("subagent_resume"))
     pi.registerTool({
@@ -1939,244 +2248,27 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       },
 
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const name = params.name ?? "Resume";
-        const { autoExit, interactive } = resolveResumeLaunchBehavior(params);
-        const startTime = Date.now();
-        const id = Math.random().toString(16).slice(2, 10);
-
-        if (!isTerminalAvailable()) {
-          return muxUnavailableResult();
-        }
-
-        if (!existsSync(params.sessionPath)) {
+        const request: ResumeRequestParams = {
+          sessionPath: params.sessionPath,
+          ...(params.name !== undefined ? { name: params.name } : {}),
+          ...(params.message !== undefined ? { message: params.message } : {}),
+          ...(params.autoExit !== undefined ? { autoExit: params.autoExit } : {}),
+        };
+        if (isExtensionStale(SUBAGENTS_DIR, runtime.loadedExtensionFingerprint)) {
+          const name = request.name ?? "Resume";
+          runtime.pendingResume = request;
+          reloadRequested = true;
           return {
             content: [
-              { type: "text", text: `Error: session file not found: ${params.sessionPath}` },
+              {
+                type: "text" as const,
+                text: `Extension files changed since Pi loaded them; reloading, then resuming "${name}" automatically.`,
+              },
             ],
-            details: { error: "session not found" },
+            details: { status: "reloading", name, sessionPath: request.sessionPath },
           };
         }
-
-        let sessionPath: string;
-        let policy: PiToolPolicy;
-        try {
-          sessionPath = realpathSync(params.sessionPath);
-          policy = readPiToolPolicy(sessionPath);
-        } catch (error) {
-          const text = error instanceof Error ? error.message : String(error);
-          return {
-            content: [{ type: "text", text }],
-            details: { error: "tool policy" },
-          };
-        }
-
-        // Before loading the old session into the resumed pane, compact it
-        // when less than 60% of its context window remains. A failed or
-        // timed-out compaction never blocks the resume.
-        let contextCompaction: CompactionResult | undefined;
-        try {
-          contextCompaction = await maybeCompactSessionBeforeResume(sessionPath);
-        } catch (error) {
-          contextCompaction = {
-            status: "failed",
-            detail: error instanceof Error ? error.message : String(error),
-          };
-        }
-
-        // Record entry count before resuming so we can extract new messages
-        // (after any compaction entry, which is not part of the answer).
-        const entryCountBefore = getNewEntries(sessionPath, 0).length;
-
-        const parts = buildPiSessionArgs(sessionPath, SUBAGENTS_DIR, policy.toolAllowlist, shellQuote);
-
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-        const activityFile = getSubagentActivityFile(artifactDir, id);
-        mkdirSync(dirname(activityFile), { recursive: true });
-
-        let resumeMsgFile: string | undefined;
-        if (params.message) {
-          const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          resumeMsgFile = join(
-            artifactDir,
-            "subagent-resume",
-            `${name
-              .toLowerCase()
-              .replace(/[^a-z0-9\s-]/g, "")
-              .replace(/\s+/g, "-")
-              .replace(/-+/g, "-")
-              .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
-          );
-          mkdirSync(dirname(resumeMsgFile), { recursive: true });
-          writeFileSync(resumeMsgFile, params.message, "utf8");
-          parts.push(shellQuote(`@${resumeMsgFile}`));
-        }
-
-        // Build env prefix — propagate PI_CODING_AGENT_DIR for config isolation
-        const resumeEnvParts: string[] = [];
-        if (process.env.PI_CODING_AGENT_DIR) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellQuote(process.env.PI_CODING_AGENT_DIR)}`);
-        }
-        resumeEnvParts.push(piDenyToolsAssignment(childDeniedTools(policy.denyTools), shellQuote));
-        resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellQuote(name)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellQuote(sessionPath)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ID=${shellQuote(id)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
-        if (policy.agent) {
-          // Restores the self-spawn guard and the child's role label.
-          resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellQuote(policy.agent)}`);
-        }
-        if (autoExit) {
-          resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-        }
-        const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
-
-        const command = `${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
-        const launchScriptFile = join(
-          artifactDir,
-          "subagent-scripts",
-          `${name
-            .toLowerCase()
-            .replace(/[^a-z0-9\s-]/g, "")
-            .replace(/\s+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
-        );
-        const surface = await launchSubagentTerminal({
-          name,
-          task: params.message ?? "resumed session",
-          cwd: ctx.cwd,
-          layout: resolveSubagentLayout(),
-          command,
-          scriptPath: launchScriptFile,
-        });
-
-        // Register as a running subagent for widget tracking
-        const running: RunningSubagent = {
-          id,
-          name,
-          task: params.message ?? "resumed session",
-          surface,
-          startTime,
-          sessionFile: sessionPath,
-          launchScriptFile,
-          activityFile,
-          interactive,
-          runtimePlan: undefined,
-          lifecycle: createLifecycle(startTime),
-        };
-        runningSubagents.set(id, running);
-        startWidgetRefresh();
-        startStatusRefresh(pi);
-
-        // Fire-and-forget watcher
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            const completionApi = selectCompletionApi(pi, runtime.pi);
-
-            if (result.ping) {
-              const sessionRef = `\n\nSession: ${sessionPath}\nResume: pi --session ${sessionPath}`;
-              completionApi.sendMessage(
-                {
-                  customType: "subagent_ping",
-                  content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
-                  display: true,
-                  details: {
-                    name: result.ping.name,
-                    message: result.ping.message,
-                    sessionFile: sessionPath,
-                  },
-                },
-                { triggerTurn: true, deliverAs: "steer" },
-              );
-              return;
-            }
-
-            const allEntries = getNewEntries(sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
-            const basePresentation = resolveResultPresentation(
-              { ...result, summary, sessionFile: sessionPath },
-              name,
-            );
-            const presentation = running.runtimePlan?.runtimeMismatch
-              ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
-              : basePresentation;
-
-            completionApi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name,
-                  task: params.message ?? "resumed session",
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: sessionPath,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            selectCompletionApi(pi, runtime.pi).sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Resume error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
-
-        const compactNote =
-          contextCompaction?.status === "compacted"
-            ? ` Context compacted (${Math.round(contextCompaction.percentUsedBefore ?? 0)}% → ${
-                contextCompaction.percentUsedAfter === undefined
-                  ? "?"
-                  : Math.round(contextCompaction.percentUsedAfter)
-              }% used).`
-            : "";
-        return {
-          content: [{ type: "text", text: `Session "${name}" resumed.${compactNote}` }],
-          details: {
-            id,
-            name,
-            sessionPath,
-            launchScriptFile,
-            status: "started",
-            ...(contextCompaction ? { contextCompaction } : {}),
-          },
-        };
+        return await resumeSubagentSession(request, ctx);
       },
     });
 
