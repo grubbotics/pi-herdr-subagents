@@ -42,6 +42,10 @@ import {
   buildPiPromptArgs,
   combineSubagentIdentity,
 } from "./harness/index.ts";
+import {
+  maybeCompactSessionBeforeResume,
+  type CompactionResult,
+} from "./context-compact.ts";
 import { resolveModelDefault, type ModelConfig } from "./model-config.ts";
 import { getSubagentConfig } from "./config.ts";
 import { describeDefaultRouting, resolveCliRouting } from "./cli-routing.ts";
@@ -1966,7 +1970,21 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
+        // Before loading the old session into the resumed pane, compact it
+        // when less than 60% of its context window remains. A failed or
+        // timed-out compaction never blocks the resume.
+        let contextCompaction: CompactionResult | undefined;
+        try {
+          contextCompaction = await maybeCompactSessionBeforeResume(sessionPath);
+        } catch (error) {
+          contextCompaction = {
+            status: "failed",
+            detail: error instanceof Error ? error.message : String(error),
+          };
+        }
+
         // Record entry count before resuming so we can extract new messages
+        // (after any compaction entry, which is not part of the answer).
         const entryCountBefore = getNewEntries(sessionPath, 0).length;
 
         const parts = buildPiSessionArgs(sessionPath, SUBAGENTS_DIR, policy.toolAllowlist, shellQuote);
@@ -2140,14 +2158,23 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           });
 
+        const compactNote =
+          contextCompaction?.status === "compacted"
+            ? ` Context compacted (${Math.round(contextCompaction.percentUsedBefore ?? 0)}% → ${
+                contextCompaction.percentUsedAfter === undefined
+                  ? "?"
+                  : Math.round(contextCompaction.percentUsedAfter)
+              }% used).`
+            : "";
         return {
-          content: [{ type: "text", text: `Session "${name}" resumed.` }],
+          content: [{ type: "text", text: `Session "${name}" resumed.${compactNote}` }],
           details: {
             id,
             name,
             sessionPath,
             launchScriptFile,
             status: "started",
+            ...(contextCompaction ? { contextCompaction } : {}),
           },
         };
       },

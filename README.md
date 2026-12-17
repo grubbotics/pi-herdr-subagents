@@ -414,6 +414,8 @@ Resume any Pi child session by its reported `.jsonl` path, including forked sess
 
 `subagent_resume` restores the Pi child's original `tools` allowlist and its `spawning` and `deny-tools` restrictions, even if you rename the pane or edit the agent definition. If an older session lacks a complete policy, start a new helper with the intended restrictions. Opening the transcript manually with `pi --session` does not apply the saved subagent policy.
 
+Before launching the resumed Pi session, `subagent_resume` checks the session's context usage (`get_session_stats` over a headless Pi RPC). When less than 60% of the context window remains (more than 40% used), it compacts the session first with Pi's `compact` command, so the follow-on starts from the summary instead of reloading the whole history. Compaction is best-effort: if the check or the compaction fails or times out, the resume proceeds without it. The result notes when compaction happened (for example `Context compacted (96% → 3% used).`).
+
 **Interaction flow:**
 1. Child calls `caller_ping({ message: "Not sure which schema to use" })`
 2. Child session exits (like `subagent_done`)

@@ -46,6 +46,12 @@ esac
 `, { mode: 0o700 });
   writeFileSync(join(root, "pi"), `#!/bin/sh
 set -eu
+if [ "\${1-}" = "--mode" ] && [ "\${2-}" = "rpc" ]; then
+  # Resume's context check: a small session, so no compaction is needed.
+  IFS= read -r line || true
+  printf '{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":1000,"contextWindow":1000000,"percent":0.1}}}\n'
+  exit 0
+fi
 printf '%s\\n' "\${PI_DENY_TOOLS-}" >> "$POLICY_LOG"
 printf '%s\\n' "$PI_SUBAGENT_SESSION" >> "$POLICY_LOG.sessions"
 printf '%s\\n' "\${PI_SUBAGENT_AGENT-}" >> "$POLICY_LOG.agents"
