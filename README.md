@@ -186,7 +186,7 @@ agy uses its own default model. An explicit `thinking:` override maps to
 name: gemini
 description: Gemini via the Antigravity CLI
 cli: agy
-cli-model: gemini-4-hydrogen-high
+cli-model: gemini-helium-high
 auto-exit: true
 ---
 ```
@@ -314,7 +314,7 @@ To stop subagents from inheriting the parent's model, route them to another harn
 {
   "defaults": {
     "cli": "agy",
-    "cliModel": "gemini-4-hydrogen-high"
+    "cliModel": "gemini-helium-high"
   }
 }
 ```
@@ -498,7 +498,7 @@ You are a specialized agent that does X...
 | `name`        | string  | Agent name (used in `agent: "my-agent"`)                                                                                                                                                                                                                                    |
 | `description` | string  | Shown in `subagents_list` output                                                                                                                                                                                                                                            |
 | `model`       | string  | Optional exact authenticated model default; omit to inherit the parent                                                                                                                                                                                                      |
-| `cli-model`   | string  | Model ID passed as is to a non-Pi `cli` (for example `gemini-4-hydrogen-high` for `agy`); not checked against Pi's catalog |
+| `cli-model`   | string  | Model ID passed as is to a non-Pi `cli` (for example `gemini-helium-high` for `agy`); not checked against Pi's catalog |
 | `thinking`    | string  | Optional Pi thinking default (`off` through `max`); omit to inherit the parent                                                                                                                                                                                                                                 |
 | `tools`       | string  | Comma-separated **native pi tools only**: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`                                                                                                                                                                             |
 | `skills`      | string  | Comma-separated skill names to auto-load                                                                                                                                                                                                                                    |

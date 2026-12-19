@@ -11,7 +11,7 @@
 export interface CliDefaults {
   /** Harness CLI for subagents that choose neither a CLI nor a model, e.g. "agy". */
   cli?: string;
-  /** CLI-native model id passed to that CLI, e.g. "gemini-4-hydrogen-high". */
+  /** CLI-native model id passed to that CLI, e.g. "gemini-helium-high". */
   cliModel?: string;
 }
 

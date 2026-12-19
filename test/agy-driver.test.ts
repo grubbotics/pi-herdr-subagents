@@ -25,7 +25,7 @@ function tempDir(prefix: string): string {
 function launchContext(overrides: Partial<SubagentLaunchContext> = {}): SubagentLaunchContext {
   return {
     params: { id: "abc12345", name: "Gemini", task: "Investigate the flaky test" },
-    agentDefs: { name: "gemini", cli: "agy", cliModel: "gemini-4-hydrogen-high" },
+    agentDefs: { name: "gemini", cli: "agy", cliModel: "gemini-helium-high" },
     runtimePlan: {
       provider: "anthropic",
       modelId: "claude-opus-5-5",
@@ -53,12 +53,12 @@ function launchContext(overrides: Partial<SubagentLaunchContext> = {}): Subagent
 }
 
 describe("CLI routing", () => {
-  const defaults = { cli: "agy", cliModel: "gemini-4-hydrogen-high" };
+  const defaults = { cli: "agy", cliModel: "gemini-helium-high" };
 
   it("routes bare spawns to the default CLI instead of inheriting the parent model", () => {
     assert.deepEqual(resolveCliRouting({ inheritsConversationContext: false, defaults }), {
       cli: "agy",
-      cliModel: "gemini-4-hydrogen-high",
+      cliModel: "gemini-helium-high",
       source: "default",
     });
   });
@@ -86,11 +86,11 @@ describe("CLI routing", () => {
 
   it("prefers an agent's cli-model over the default model", () => {
     const routing = resolveCliRouting({
-      agentCliModel: "gemini-4-hydrogen-xhigh",
+      agentCliModel: "gemini-helium-xhigh",
       inheritsConversationContext: false,
       defaults,
     });
-    assert.equal(routing.cliModel, "gemini-4-hydrogen-xhigh");
+    assert.equal(routing.cliModel, "gemini-helium-xhigh");
   });
 
   it("inherits the parent runtime when no default CLI is configured", () => {
@@ -107,16 +107,16 @@ describe("CLI routing", () => {
   it("describes the routing to the orchestrator", () => {
     assert.match(describeDefaultRouting({}), /inherit the parent runtime/);
     const text = describeDefaultRouting(defaults);
-    assert.match(text, /agy CLI \(gemini-4-hydrogen-high\)/);
+    assert.match(text, /agy CLI \(gemini-helium-high\)/);
     assert.match(text, /not the parent model/);
   });
 });
 
 describe("defaults config", () => {
   it("parses cli and cliModel", () => {
-    assert.deepEqual(parseDefaultsConfig({ cli: " agy ", cliModel: "gemini-4-hydrogen-high" }, "x"), {
+    assert.deepEqual(parseDefaultsConfig({ cli: " agy ", cliModel: "gemini-helium-high" }, "x"), {
       cli: "agy",
-      cliModel: "gemini-4-hydrogen-high",
+      cliModel: "gemini-helium-high",
     });
     assert.deepEqual(parseDefaultsConfig(undefined, "x"), {});
   });
@@ -164,7 +164,7 @@ describe("Antigravity CLI harness driver", () => {
     const built = driver.buildCommand(launchContext());
     assert.equal(built.cli, "agy");
     assert.equal(built.sentinelFile, "/tmp/pi-agy-abc12345-done");
-    assert.equal(built.displayModel, "gemini-4-hydrogen-high");
+    assert.equal(built.displayModel, "gemini-helium-high");
     assert.ok(
       built.command.startsWith(
         "cd '/tmp/project' && PI_AGY_SENTINEL='/tmp/pi-agy-abc12345-done' PI_AGY_AUTO_EXIT=1 " +
@@ -173,7 +173,7 @@ describe("Antigravity CLI harness driver", () => {
       built.command,
     );
     assert.match(built.command, /--prompt-interactive '[^']*You are a careful investigator\.[^']*Investigate the flaky test/);
-    assert.match(built.command, /--model 'gemini-4-hydrogen-high'/);
+    assert.match(built.command, /--model 'gemini-helium-high'/);
     assert.match(built.command, /--dangerously-skip-permissions/);
     assert.match(built.command, /--settings '\{"trustedWorkspaces":\["\/tmp\/project"/);
     assert.match(built.command, /; echo '__SUBAGENT_DONE_'\$\?'__'$/);
